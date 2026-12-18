@@ -2,7 +2,7 @@
 /**
  * Plugin Name: NSH Membership Directory
  * Description: Imports paid members from workbooks or reviewed PayPal emails and provides searchable directories.
- * Version: 1.13.0
+ * Version: 1.14.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: NSH
@@ -2548,6 +2548,95 @@ function nsh_membership_discount_handle_scan()
 }
 add_action('admin_post_nsh_membership_discount_scan', 'nsh_membership_discount_handle_scan');
 
+function nsh_membership_discount_handle_manual_request()
+{
+    global $wpdb;
+
+    if (!current_user_can('manage_options')) {
+        wp_die(esc_html__('You do not have permission to add a discount membership request.', 'nsh-membership-directory'));
+    }
+    check_admin_referer('nsh_membership_discount_manual_request');
+
+    $sender_name = isset($_POST['sender_name'])
+        ? sanitize_text_field(wp_unslash($_POST['sender_name']))
+        : '';
+    $sender_email_input = isset($_POST['sender_email'])
+        ? sanitize_email(wp_unslash($_POST['sender_email']))
+        : '';
+    $sender_email = nsh_membership_normalize_email($sender_email_input);
+    $subject = isset($_POST['subject'])
+        ? sanitize_text_field(wp_unslash($_POST['subject']))
+        : '';
+    $body = isset($_POST['message_body'])
+        ? sanitize_textarea_field(wp_unslash($_POST['message_body']))
+        : '';
+    $normalized_body = preg_replace('/\s+/u', ' ', trim($body));
+    if ($normalized_body === null) {
+        $normalized_body = preg_replace('/\s+/', ' ', trim($body));
+    }
+    $received_date = isset($_POST['received_date'])
+        ? sanitize_text_field(wp_unslash($_POST['received_date']))
+        : '';
+
+    if (!is_string($normalized_body)) {
+        nsh_membership_discount_redirect('The manually entered email body could not be normalized.', false);
+    }
+    $body = $normalized_body;
+    if ($sender_name === '' || $sender_email === '' || $subject === '') {
+        nsh_membership_discount_redirect('Enter a sender name, valid sender email address, and subject for the manual request.', false);
+    }
+
+    if ($received_date !== '') {
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', $received_date, new DateTimeZone('UTC'));
+        $date_errors = DateTimeImmutable::getLastErrors();
+        if (
+            !$date
+            || ($date_errors && (!empty($date_errors['warning_count']) || !empty($date_errors['error_count'])))
+            || $date->format('Y-m-d') !== $received_date
+        ) {
+            nsh_membership_discount_redirect('Enter the received date using YYYY-MM-DD.', false);
+        }
+        $message_date = $date->format('Y-m-d 00:00:00');
+    } else {
+        $message_date = current_time('mysql', true);
+    }
+
+    $message_uid = random_int(1, PHP_INT_MAX);
+    $uid_validity = random_int(1, PHP_INT_MAX);
+    $sender = $sender_name . ' <' . $sender_email . '>';
+    $table_name = nsh_membership_discount_requests_table_name();
+    $wpdb->last_error = '';
+    $inserted = $wpdb->insert(
+        $table_name,
+        array(
+            'source_mailbox' => 'MANUAL',
+            'message_uid' => $message_uid,
+            'uid_validity' => $uid_validity,
+            'sender' => $sender,
+            'sender_name' => $sender_name,
+            'sender_email' => $sender_email,
+            'subject' => $subject,
+            'message_date' => $message_date,
+            'message_body' => $body,
+            'has_attachment' => 0,
+            'attachment_names' => '[]',
+            'body_fetched' => $body === '' ? 0 : 1,
+            'status' => 'pending',
+            'created_at' => current_time('mysql', true),
+        ),
+        array('%s', '%d', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%d', '%s', '%s')
+    );
+    if ($inserted === false) {
+        nsh_membership_discount_redirect('Could not add the manual discount request: ' . $wpdb->last_error, false);
+    }
+
+    nsh_membership_discount_redirect(
+        sprintf('Manual discount request added for %s.', $sender_email),
+        true
+    );
+}
+add_action('admin_post_nsh_membership_discount_manual_request', 'nsh_membership_discount_handle_manual_request');
+
 function nsh_membership_discount_handle_approve()
 {
     global $wpdb;
@@ -2674,6 +2763,60 @@ function nsh_membership_discount_handle_approve()
     );
 }
 add_action('admin_post_nsh_membership_discount_approve', 'nsh_membership_discount_handle_approve');
+
+function nsh_membership_discount_handle_reject()
+{
+    global $wpdb;
+
+    if (!current_user_can('manage_options')) {
+        wp_die(esc_html__('You do not have permission to reject discount membership requests.', 'nsh-membership-directory'));
+    }
+    $request_id = isset($_POST['request_id']) ? absint(wp_unslash($_POST['request_id'])) : 0;
+    check_admin_referer('nsh_membership_discount_reject_' . $request_id);
+    if (!$request_id) {
+        nsh_membership_discount_redirect('Select a valid discount request to reject.', false);
+    }
+
+    $request_table = nsh_membership_discount_requests_table_name();
+    if ($wpdb->query('START TRANSACTION') === false) {
+        nsh_membership_discount_redirect('Could not start the discount request rejection: ' . $wpdb->last_error, false);
+    }
+    $wpdb->last_error = '';
+    $request = $wpdb->get_row($wpdb->prepare(
+        "SELECT id, status FROM $request_table WHERE id = %d FOR UPDATE",
+        $request_id
+    ));
+    if ($wpdb->last_error !== '') {
+        $wpdb->query('ROLLBACK');
+        nsh_membership_discount_redirect('Could not load the discount request: ' . $wpdb->last_error, false);
+    }
+    if (!$request || $request->status !== 'pending') {
+        $wpdb->query('ROLLBACK');
+        nsh_membership_discount_redirect('Only a pending discount request can be rejected.', false);
+    }
+
+    $updated = $wpdb->update(
+        $request_table,
+        array(
+            'status' => 'rejected',
+            'processed_at' => current_time('mysql', true),
+        ),
+        array('id' => $request_id, 'status' => 'pending'),
+        array('%s', '%s'),
+        array('%d', '%s')
+    );
+    if ($updated === false || $updated !== 1) {
+        $wpdb->query('ROLLBACK');
+        nsh_membership_discount_redirect('Could not reject the discount request: ' . $wpdb->last_error, false);
+    }
+    if ($wpdb->query('COMMIT') === false) {
+        $wpdb->query('ROLLBACK');
+        nsh_membership_discount_redirect('The discount request rejection could not be committed: ' . $wpdb->last_error, false);
+    }
+
+    nsh_membership_discount_redirect('The discount request was rejected and removed from the request list.', true);
+}
+add_action('admin_post_nsh_membership_discount_reject', 'nsh_membership_discount_handle_reject');
 
 function nsh_membership_discount_payment_link_email($profile)
 {
@@ -2902,7 +3045,7 @@ function nsh_membership_discount_handle_match()
 }
 add_action('admin_post_nsh_membership_discount_match', 'nsh_membership_discount_handle_match');
 
-function nsh_membership_discount_requests_query($limit = 100)
+function nsh_membership_discount_requests_query($limit = 100, $include_rejected = false)
 {
     global $wpdb;
 
@@ -2929,6 +3072,7 @@ function nsh_membership_discount_requests_query($limit = 100)
                       WHERE LOWER(m.email) = LOWER(r.sender_email) AND m.status = 'merged' AND m.merged_into IS NOT NULL
                       ORDER BY m.id DESC LIMIT 1)
                  )
+              " . ($include_rejected ? '' : "WHERE r.status <> 'rejected'") . "
               ORDER BY r.message_date DESC, r.id DESC";
     if ($limit !== null) {
         $query = $wpdb->prepare($query . ' LIMIT %d', max(1, (int) $limit));
@@ -2955,7 +3099,7 @@ function nsh_membership_discount_handle_export_csv()
     check_admin_referer('nsh_membership_discount_export_csv');
 
     $wpdb->last_error = '';
-    $requests = $wpdb->get_results(nsh_membership_discount_requests_query(null));
+    $requests = $wpdb->get_results(nsh_membership_discount_requests_query(null, true));
     if ($wpdb->last_error !== '') {
         nsh_membership_discount_redirect('Could not load discount membership report data: ' . $wpdb->last_error, false);
     }
@@ -3010,7 +3154,9 @@ function nsh_membership_discount_handle_export_csv()
             $request->subject,
             $body_fetched
                 ? (string) $request->message_body
-                : '[Body unavailable: email must be rescanned and may no longer be in the inbox.]',
+                : ($request->source_mailbox === 'MANUAL'
+                    ? '[Body was not provided for this manually added request.]'
+                    : '[Body unavailable: email must be rescanned and may no longer be in the inbox.]'),
             !$body_fetched ? 'Unknown' : (!empty($request->has_attachment) ? 'Yes' : 'No'),
             $body_fetched ? implode('; ', array_map('strval', $attachment_names)) : '[Unavailable]',
         );
@@ -3103,7 +3249,7 @@ function nsh_membership_discount_requests_render_page()
         delete_transient($notice_key);
         echo '<div class="notice ' . esc_attr($notice['success'] ? 'notice-success' : 'notice-error') . ' is-dismissible"><p>' . esc_html($notice['message']) . '</p></div>';
     }
-    echo '<p>' . esc_html__('Scan the membership@northshorehikers.org inbox for discount-related requests. Matching messages are listed with the sender email and correlated member record. Email body text and attachment names are saved for the CSV report. Approving a matched request adds “Discount Membership Eligible: Yes” to that member; it does not create members or change payment records. Unmatched requests stay pending.', 'nsh-membership-directory') . '</p>';
+    echo '<p>' . esc_html__('Scan the membership@northshorehikers.org inbox for discount-related requests, or add a missed request manually. Matching messages are listed with the sender email and correlated member record. Email body text and attachment names are saved for the CSV report. Marking a matched request eligible adds “Discount Membership Eligible: Yes” to that member; it does not create members or change payment records. Rejected requests are hidden from this list.', 'nsh-membership-directory') . '</p>';
     if (!function_exists('imap_open')) {
         echo '<div class="notice notice-error"><p>' . esc_html__('The PHP IMAP extension is not enabled on this PHP installation.', 'nsh-membership-directory') . '</p></div>';
     }
@@ -3124,6 +3270,22 @@ function nsh_membership_discount_requests_render_page()
     wp_nonce_field('nsh_membership_discount_export_csv');
     submit_button(__('Export all scanned emails as CSV', 'nsh-membership-directory'), 'secondary');
     echo '</form>';
+    echo '<details style="margin-top:12px;"><summary>' . esc_html__('Add a missed request manually', 'nsh-membership-directory') . '</summary>';
+    echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="max-width:640px;margin-top:12px;">';
+    echo '<input type="hidden" name="action" value="nsh_membership_discount_manual_request">';
+    wp_nonce_field('nsh_membership_discount_manual_request');
+    echo '<p><label for="nsh-discount-manual-name">' . esc_html__('Sender name', 'nsh-membership-directory') . '</label><br>';
+    echo '<input class="regular-text" id="nsh-discount-manual-name" type="text" name="sender_name" required></p>';
+    echo '<p><label for="nsh-discount-manual-email">' . esc_html__('Sender email', 'nsh-membership-directory') . '</label><br>';
+    echo '<input class="regular-text" id="nsh-discount-manual-email" type="email" name="sender_email" required></p>';
+    echo '<p><label for="nsh-discount-manual-subject">' . esc_html__('Email subject', 'nsh-membership-directory') . '</label><br>';
+    echo '<input class="regular-text" id="nsh-discount-manual-subject" type="text" name="subject" required></p>';
+    echo '<p><label for="nsh-discount-manual-date">' . esc_html__('Date received (optional)', 'nsh-membership-directory') . '</label><br>';
+    echo '<input id="nsh-discount-manual-date" type="date" name="received_date"></p>';
+    echo '<p><label for="nsh-discount-manual-body">' . esc_html__('Email body (optional)', 'nsh-membership-directory') . '</label><br>';
+    echo '<textarea class="large-text" id="nsh-discount-manual-body" name="message_body" rows="5"></textarea></p>';
+    submit_button(__('Add request', 'nsh-membership-directory'));
+    echo '</form></details>';
 
     echo '<h2>' . esc_html__('Eligible members', 'nsh-membership-directory') . '</h2>';
     $eligible_members = nsh_membership_discount_get_eligible_members();
@@ -3265,6 +3427,14 @@ function nsh_membership_discount_requests_render_page()
             echo esc_html__('Match a member before approval', 'nsh-membership-directory');
         } else {
             echo '—';
+        }
+        if ($request->status === 'pending') {
+            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+            echo '<input type="hidden" name="action" value="nsh_membership_discount_reject">';
+            echo '<input type="hidden" name="request_id" value="' . esc_attr((string) $request->id) . '">';
+            wp_nonce_field('nsh_membership_discount_reject_' . (int) $request->id);
+            echo '<button type="submit" class="button button-secondary" onclick="return confirm(\'' . esc_js(__('Reject this discount request and remove it from this list?', 'nsh-membership-directory')) . '\');">' . esc_html__('Reject', 'nsh-membership-directory') . '</button>';
+            echo '</form>';
         }
         echo '</td></tr>';
     }
