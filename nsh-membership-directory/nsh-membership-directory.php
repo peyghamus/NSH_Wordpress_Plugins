@@ -2,7 +2,7 @@
 /**
  * Plugin Name: NSH Membership Directory
  * Description: Imports paid members from workbooks or reviewed PayPal emails and provides searchable directories.
- * Version: 1.14.0
+ * Version: 1.15.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: NSH
@@ -2956,15 +2956,19 @@ function nsh_membership_discount_handle_match()
         nsh_membership_discount_redirect('Select a valid discount request.', false);
     }
 
-    $member_id = isset($_POST['match_member_id']) ? absint(wp_unslash($_POST['match_member_id'])) : 0;
+    $member_selection = isset($_POST['match_member_id'])
+        ? sanitize_text_field(wp_unslash($_POST['match_member_id']))
+        : '';
+    $create_new_member = $member_selection === 'new';
+    $member_id = $create_new_member ? 0 : absint($member_selection);
     $email_input = isset($_POST['match_email'])
         ? sanitize_text_field(wp_unslash($_POST['match_email']))
         : '';
     $email = nsh_membership_normalize_email($email_input);
-    if (!$member_id && $email === '') {
+    if (!$create_new_member && !$member_id && $email === '') {
         nsh_membership_discount_redirect('Choose a suggested member or enter that member’s existing email address.', false);
     }
-    if ($member_id && $email_input !== '') {
+    if (($member_id || $create_new_member) && $email_input !== '') {
         nsh_membership_discount_redirect('Choose a suggested member or use the email field, not both.', false);
     }
 
@@ -2975,7 +2979,7 @@ function nsh_membership_discount_handle_match()
     }
     $wpdb->last_error = '';
     $request = $wpdb->get_row($wpdb->prepare(
-        "SELECT id, status FROM $request_table WHERE id = %d FOR UPDATE",
+        "SELECT id, status, sender_name, sender_email FROM $request_table WHERE id = %d FOR UPDATE",
         $request_id
     ));
     if ($wpdb->last_error !== '') {
@@ -2987,44 +2991,107 @@ function nsh_membership_discount_handle_match()
         nsh_membership_discount_redirect('The discount request was not found or has already been processed.', false);
     }
 
-    $wpdb->last_error = '';
-    if ($member_id) {
-        $member = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, email, status, merged_into FROM $member_table WHERE id = %d FOR UPDATE",
-            $member_id
-        ));
-    } else {
-        $member = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, email, status, merged_into
-             FROM $member_table
-             WHERE LOWER(email) = %s
-             ORDER BY (status = 'merged') ASC, id ASC
+    if ($create_new_member) {
+        $sender_email = nsh_membership_normalize_email($request->sender_email);
+        $sender_name = trim(sanitize_text_field((string) $request->sender_name));
+        if ($sender_email === '' || $sender_name === '') {
+            $wpdb->query('ROLLBACK');
+            nsh_membership_discount_redirect('This request needs a valid sender name and email address before a new member can be created.', false);
+        }
+
+        $identity_key = hash('sha256', 'email:' . $sender_email);
+        $wpdb->last_error = '';
+        $existing_member_id = $wpdb->get_var($wpdb->prepare(
+            "SELECT id FROM $member_table
+             WHERE identity_key = %s OR LOWER(email) = %s
              LIMIT 1 FOR UPDATE",
-            $email
-        ));
-    }
-    if ($wpdb->last_error !== '') {
-        $wpdb->query('ROLLBACK');
-        nsh_membership_discount_redirect('Could not find the selected member: ' . $wpdb->last_error, false);
-    }
-    if ($member && $member->status === 'merged' && !empty($member->merged_into)) {
-        $member = $wpdb->get_row($wpdb->prepare(
-            "SELECT id, email, status, merged_into FROM $member_table WHERE id = %d FOR UPDATE",
-            (int) $member->merged_into
+            $identity_key,
+            $sender_email
         ));
         if ($wpdb->last_error !== '') {
             $wpdb->query('ROLLBACK');
-            nsh_membership_discount_redirect('Could not load the primary member for this match: ' . $wpdb->last_error, false);
+            nsh_membership_discount_redirect('Could not check whether the sender is already a member: ' . $wpdb->last_error, false);
         }
-    }
-    if (!$member || $member->status === 'merged' || empty($member->email)) {
-        $wpdb->query('ROLLBACK');
-        nsh_membership_discount_redirect('No existing member matched the selected member ID or email address. The request remains unmatched.', false);
+        if ($existing_member_id) {
+            $wpdb->query('ROLLBACK');
+            nsh_membership_discount_redirect('That sender email already belongs to a member. Select the existing member or link the request using their email instead.', false);
+        }
+
+        $name_parts = preg_split('/\s+/', $sender_name, 2);
+        $profile = array(
+            'Buyer Full Name' => $sender_name,
+            'First Name' => $name_parts[0],
+            'Email Address' => $sender_email,
+        );
+        if (!empty($name_parts[1])) {
+            $profile['Last Name'] = $name_parts[1];
+        }
+        $encoded_profile = wp_json_encode($profile);
+        if ($encoded_profile === false) {
+            $wpdb->query('ROLLBACK');
+            nsh_membership_discount_redirect('The new member profile could not be encoded; no records were changed.', false);
+        }
+
+        $now = current_time('mysql', true);
+        $wpdb->last_error = '';
+        $created = $wpdb->insert(
+            $member_table,
+            array(
+                'identity_key' => $identity_key,
+                'email' => $sender_email,
+                'profile_data' => $encoded_profile,
+                'search_text' => nsh_membership_person_search_text($profile, $sender_email),
+                'status' => 'active',
+                'first_seen' => $now,
+                'last_seen' => $now,
+            ),
+            array('%s', '%s', '%s', '%s', '%s', '%s', '%s')
+        );
+        if ($created === false || (int) $wpdb->insert_id < 1) {
+            $wpdb->query('ROLLBACK');
+            nsh_membership_discount_redirect('Could not create the new member: ' . $wpdb->last_error, false);
+        }
+        $member_id = (int) $wpdb->insert_id;
+    } else {
+        $wpdb->last_error = '';
+        if ($member_id) {
+            $member = $wpdb->get_row($wpdb->prepare(
+                "SELECT id, email, status, merged_into FROM $member_table WHERE id = %d FOR UPDATE",
+                $member_id
+            ));
+        } else {
+            $member = $wpdb->get_row($wpdb->prepare(
+                "SELECT id, email, status, merged_into
+                 FROM $member_table
+                 WHERE LOWER(email) = %s
+                 ORDER BY (status = 'merged') ASC, id ASC
+                 LIMIT 1 FOR UPDATE",
+                $email
+            ));
+        }
+        if ($wpdb->last_error !== '') {
+            $wpdb->query('ROLLBACK');
+            nsh_membership_discount_redirect('Could not find the selected member: ' . $wpdb->last_error, false);
+        }
+        if ($member && $member->status === 'merged' && !empty($member->merged_into)) {
+            $member = $wpdb->get_row($wpdb->prepare(
+                "SELECT id, email, status, merged_into FROM $member_table WHERE id = %d FOR UPDATE",
+                (int) $member->merged_into
+            ));
+            if ($wpdb->last_error !== '') {
+                $wpdb->query('ROLLBACK');
+                nsh_membership_discount_redirect('Could not load the primary member for this match: ' . $wpdb->last_error, false);
+            }
+        }
+        if (!$member || $member->status === 'merged' || empty($member->email)) {
+            $wpdb->query('ROLLBACK');
+            nsh_membership_discount_redirect('No existing member matched the selected member ID or email address. The request remains unmatched.', false);
+        }
     }
 
     $updated = $wpdb->update(
         $request_table,
-        array('member_id' => (int) $member->id),
+        array('member_id' => $member_id),
         array('id' => $request_id, 'status' => 'pending'),
         array('%d'),
         array('%d', '%s')
@@ -3039,7 +3106,9 @@ function nsh_membership_discount_handle_match()
     }
 
     nsh_membership_discount_redirect(
-        sprintf('Linked the discount request to member #%d. Approve it separately to mark discount eligibility.', (int) $member->id),
+        $create_new_member
+            ? sprintf('Created member #%d and linked the discount request. Approve it separately to mark discount eligibility.', $member_id)
+            : sprintf('Linked the discount request to member #%d. Approve it separately to mark discount eligibility.', $member->id),
         true
     );
 }
@@ -3406,10 +3475,19 @@ function nsh_membership_discount_requests_render_page()
                     $label = $suggestion['name'] . ' — ' . $suggestion['email'];
                     echo '<option value="' . esc_attr((string) $suggestion['id']) . '">' . esc_html($label) . '</option>';
                 }
+                $can_create_new_member = empty($suggestions)
+                    && nsh_membership_normalize_email($request->sender_email) !== ''
+                    && trim((string) $request->sender_name) !== '';
+                if ($can_create_new_member) {
+                    echo '<option value="new">' . esc_html__('Add as new member', 'nsh-membership-directory') . '</option>';
+                }
                 echo '</select><br>';
                 echo '<label class="screen-reader-text" for="nsh-discount-email-' . esc_attr((string) $request->id) . '">' . esc_html__('Existing member email address', 'nsh-membership-directory') . '</label>';
                 echo '<input id="nsh-discount-email-' . esc_attr((string) $request->id) . '" type="email" name="match_email" placeholder="' . esc_attr__('Or enter member’s existing email', 'nsh-membership-directory') . '"><br>';
-                echo submit_button(__('Link member', 'nsh-membership-directory'), 'secondary', 'submit', false);
+                $submit_label = $can_create_new_member
+                    ? __('Link member or add new', 'nsh-membership-directory')
+                    : __('Link member', 'nsh-membership-directory');
+                echo submit_button($submit_label, 'secondary', 'submit', false);
                 echo '</form>';
             }
         } else {
